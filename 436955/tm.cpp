@@ -31,7 +31,6 @@
 #include <vector>
 #include <mutex>
 #include <unordered_map>
-#include <unordered_set>
 #include <cstring>
 #include <algorithm>
 #include <new>
@@ -107,7 +106,7 @@ struct alignas(64) Transaction
     std::vector<char> dirty_values;
     std::unordered_map<uint64_t, size_t> dirty_index;
     std::vector<Stripe *> locked_stripes;
-    std::vector<void *> new_segments;
+    std::vector<std::pair<void *, size_t>> new_segments;
     std::vector<void *> freed_segments;
 
     bool try_start()
@@ -161,15 +160,11 @@ struct alignas(64) Transaction
 
     void abort()
     {
-        for (auto segment : new_segments)
-            free(segment);
+        for (auto &segment : new_segments)
+            free(segment.first);
         finish();
     }
 };
-
-std::atomic<uint64_t> next_region_id{1};
-thread_local uint64_t last_region_id = 0;
-thread_local Transaction *last_transaction = nullptr;
 
 struct Region
 {
@@ -178,18 +173,16 @@ struct Region
     size_t _size;
     void *_start;
     Stripe *stripes;
-    uint64_t id;
     std::atomic<Transaction *> transactions{nullptr};
 
     alignas(64) std::atomic<uint64_t> clock{0};
 
     alignas(64) std::mutex segments_lock;
-    std::unordered_set<void *> segments;
+    std::unordered_map<void *, size_t> segments;
     std::vector<std::pair<uint64_t, void *>> memory_to_free;
 
     Region(size_t size, size_t align)
     {
-        this->id = next_region_id.fetch_add(1);
         this->align = align;
         this->align_log = __builtin_ctzll(align);
         this->_size = size;
@@ -216,8 +209,8 @@ struct Region
             transaction = next;
         }
 
-        for (auto segment : segments)
-            free(segment);
+        for (auto &segment : segments)
+            free(segment.first);
         for (auto &entry : memory_to_free)
             free(entry.second);
         free(_start);
@@ -236,9 +229,6 @@ struct Region
 
     Transaction *get_transaction()
     {
-        if (last_region_id == id && last_transaction->try_start())
-            return last_transaction;
-
         Transaction *transaction = transactions.load();
         while (transaction != nullptr && !transaction->try_start())
             transaction = transaction->next;
@@ -252,8 +242,6 @@ struct Region
                 ;
         }
 
-        last_region_id = id;
-        last_transaction = transaction;
         return transaction;
     }
 
@@ -270,11 +258,34 @@ struct Region
         return segment;
     }
 
+    void add_segment_stripes(void *segment, std::vector<Stripe *> &locked_stripes)
+    {
+        size_t size = 0;
+        {
+            std::lock_guard<std::mutex> lock(segments_lock);
+
+            auto it = segments.find(segment);
+            if (it != segments.end())
+                size = it->second;
+        }
+
+        if (size >> align_log >= NUM_STRIPES)
+        {
+            for (size_t i = 0; i < NUM_STRIPES; i++)
+                locked_stripes.push_back(&stripes[i]);
+            return;
+        }
+
+        uint64_t address = reinterpret_cast<uint64_t>(segment);
+        for (size_t offset = 0; offset < size; offset += align)
+            locked_stripes.push_back(get_stripe(address + offset));
+    }
+
     void update_segments(Transaction *transaction, uint64_t wv)
     {
         std::lock_guard<std::mutex> lock(segments_lock);
 
-        for (auto segment : transaction->new_segments)
+        for (auto &segment : transaction->new_segments)
             segments.insert(segment);
 
         for (auto segment : transaction->freed_segments)
@@ -411,6 +422,8 @@ bool tm_end(shared_t shared, tx_t tx) noexcept
     std::vector<Stripe *> &locked_stripes = transaction->locked_stripes;
     for (auto &dirty_word : transaction->dirty_memory)
         locked_stripes.push_back(dirty_word.stripe);
+    for (auto segment : transaction->freed_segments)
+        region->add_segment_stripes(segment, locked_stripes);
     std::sort(locked_stripes.begin(), locked_stripes.end());
     locked_stripes.erase(std::unique(locked_stripes.begin(), locked_stripes.end()), locked_stripes.end());
 
@@ -425,6 +438,12 @@ bool tm_end(shared_t shared, tx_t tx) noexcept
         if (!locked)
         {
             unlock_stripes(locked_stripes, index);
+            transaction->abort();
+            return false;
+        }
+        if (locked_stripes[index]->write_version() > transaction->rv)
+        {
+            unlock_stripes(locked_stripes, index + 1);
             transaction->abort();
             return false;
         }
@@ -578,7 +597,7 @@ Alloc tm_alloc(shared_t shared, tx_t tx, size_t size, void **(target)) noexcept
     if (segment == nullptr)
         return Alloc::nomem;
 
-    transaction->new_segments.push_back(segment);
+    transaction->new_segments.push_back({segment, size});
     *target = segment;
     return Alloc::success;
 }
