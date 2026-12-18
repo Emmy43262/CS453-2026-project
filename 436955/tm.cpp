@@ -37,14 +37,14 @@
 #include <new>
 #include <sys/mman.h>
 
-const size_t NUM_WORDS = 1 << 20;
+const size_t NUM_STRIPES = 1 << 20;
 const size_t MAX_LINEAR_SEARCH = 32;
 
-struct Word
+struct Stripe
 {
     std::atomic<uint64_t> write_status{0};
 
-    Word()
+    Stripe()
     {
     }
 
@@ -93,7 +93,7 @@ struct Word
 struct DirtyWord
 {
     uint64_t address;
-    Word *word;
+    Stripe *stripe;
 };
 
 struct alignas(64) Transaction
@@ -102,11 +102,11 @@ struct alignas(64) Transaction
     Transaction *next = nullptr;
     uint64_t rv;
     bool is_ro;
-    std::vector<Word *> read_memory;
+    std::vector<Stripe *> read_memory;
     std::vector<DirtyWord> dirty_memory;
     std::vector<char> dirty_values;
     std::unordered_map<uint64_t, size_t> dirty_index;
-    std::vector<Word *> locked_words;
+    std::vector<Stripe *> locked_stripes;
     std::vector<void *> new_segments;
     std::vector<void *> freed_segments;
 
@@ -132,9 +132,9 @@ struct alignas(64) Transaction
         return &dirty_values[it->second * align];
     }
 
-    void add_dirty(uint64_t address, Word *word, const char *source, size_t align)
+    void add_dirty(uint64_t address, Stripe *stripe, const char *source, size_t align)
     {
-        dirty_memory.push_back({address, word});
+        dirty_memory.push_back({address, stripe});
         dirty_values.insert(dirty_values.end(), source, source + align);
 
         if (dirty_memory.size() == MAX_LINEAR_SEARCH + 1)
@@ -153,7 +153,7 @@ struct alignas(64) Transaction
         dirty_values.clear();
         if (!dirty_index.empty())
             dirty_index.clear();
-        locked_words.clear();
+        locked_stripes.clear();
         new_segments.clear();
         freed_segments.clear();
         active.store(UINT64_MAX, std::memory_order_release);
@@ -177,7 +177,7 @@ struct Region
     size_t align_log;
     size_t _size;
     void *_start;
-    Word *words;
+    Stripe *stripes;
     uint64_t id;
     std::atomic<Transaction *> transactions{nullptr};
 
@@ -197,13 +197,13 @@ struct Region
         if (_start == nullptr)
             throw std::bad_alloc();
 
-        void *mem = mmap(nullptr, NUM_WORDS * sizeof(Word), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void *mem = mmap(nullptr, NUM_STRIPES * sizeof(Stripe), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mem == MAP_FAILED)
         {
             free(_start);
             throw std::bad_alloc();
         }
-        this->words = static_cast<Word *>(mem);
+        this->stripes = static_cast<Stripe *>(mem);
     }
 
     ~Region()
@@ -221,7 +221,7 @@ struct Region
         for (auto &entry : memory_to_free)
             free(entry.second);
         free(_start);
-        munmap(words, NUM_WORDS * sizeof(Word));
+        munmap(stripes, NUM_STRIPES * sizeof(Stripe));
     }
 
     uint64_t increment_clock()
@@ -257,9 +257,9 @@ struct Region
         return transaction;
     }
 
-    Word *get_word(uint64_t address)
+    Stripe *get_stripe(uint64_t address)
     {
-        return &words[((address >> align_log) + (address >> 26) * 0x9E377) & (NUM_WORDS - 1)];
+        return &stripes[((address >> align_log) + (address >> 26) * 0x9E377) & (NUM_STRIPES - 1)];
     }
 
     void *allocate_segment(size_t size)
@@ -386,10 +386,10 @@ tx_t tm_begin(shared_t shared, bool is_ro) noexcept
     }
 }
 
-static void unlock_words(std::vector<Word *> &locked_words, size_t num_locked)
+static void unlock_stripes(std::vector<Stripe *> &locked_stripes, size_t num_locked)
 {
     for (size_t i = 0; i < num_locked; i++)
-        locked_words[i]->release_lock();
+        locked_stripes[i]->release_lock();
 }
 
 /** [thread-safe] End the given transaction.
@@ -408,23 +408,23 @@ bool tm_end(shared_t shared, tx_t tx) noexcept
         return true;
     }
 
-    std::vector<Word *> &locked_words = transaction->locked_words;
+    std::vector<Stripe *> &locked_stripes = transaction->locked_stripes;
     for (auto &dirty_word : transaction->dirty_memory)
-        locked_words.push_back(dirty_word.word);
-    std::sort(locked_words.begin(), locked_words.end());
-    locked_words.erase(std::unique(locked_words.begin(), locked_words.end()), locked_words.end());
+        locked_stripes.push_back(dirty_word.stripe);
+    std::sort(locked_stripes.begin(), locked_stripes.end());
+    locked_stripes.erase(std::unique(locked_stripes.begin(), locked_stripes.end()), locked_stripes.end());
 
-    for (size_t index = 0; index < locked_words.size(); index++)
+    for (size_t index = 0; index < locked_stripes.size(); index++)
     {
         bool locked = false;
         for (int i = 0; i < 100; i++)
         {
-            if ((locked = locked_words[index]->try_lock()))
+            if ((locked = locked_stripes[index]->try_lock()))
                 break;
         }
         if (!locked)
         {
-            unlock_words(locked_words, index);
+            unlock_stripes(locked_stripes, index);
             transaction->abort();
             return false;
         }
@@ -434,13 +434,13 @@ bool tm_end(shared_t shared, tx_t tx) noexcept
 
     if (wv != transaction->rv + 1)
     {
-        for (auto word : transaction->read_memory)
+        for (auto stripe : transaction->read_memory)
         {
-            uint64_t lock_value = word->write_status.load();
+            uint64_t lock_value = stripe->write_status.load();
 
-            if (lock_value >> 1 > transaction->rv || (lock_value & 1 && !std::binary_search(locked_words.begin(), locked_words.end(), word)))
+            if (lock_value >> 1 > transaction->rv || (lock_value & 1 && !std::binary_search(locked_stripes.begin(), locked_stripes.end(), stripe)))
             {
-                unlock_words(locked_words, locked_words.size());
+                unlock_stripes(locked_stripes, locked_stripes.size());
                 transaction->abort();
                 return false;
             }
@@ -455,8 +455,8 @@ bool tm_end(shared_t shared, tx_t tx) noexcept
     if (has_freed || !transaction->new_segments.empty())
         region->update_segments(transaction, wv);
 
-    for (auto word : locked_words)
-        word->release_lock(wv);
+    for (auto stripe : locked_stripes)
+        stripe->release_lock(wv);
 
     transaction->finish();
 
@@ -481,14 +481,14 @@ bool read_words(Region *region, Transaction *transaction, uint64_t source_positi
             }
         }
 
-        Word *current_word = region->get_word(source_position + offset);
-        if (!current_word->read(target_position + offset, source_position + offset, align, transaction->rv))
+        Stripe *current_stripe = region->get_stripe(source_position + offset);
+        if (!current_stripe->read(target_position + offset, source_position + offset, align, transaction->rv))
         {
             transaction->abort();
             return false;
         }
         if (!transaction->is_ro)
-            transaction->read_memory.push_back(current_word);
+            transaction->read_memory.push_back(current_stripe);
     }
     return true;
 }
@@ -514,8 +514,8 @@ bool tm_read(shared_t shared, tx_t tx, void const *source, size_t size, void *ta
 
     for (size_t offset = 0; offset < size; offset += 8)
     {
-        Word *current_word = region->get_word(source_position + offset);
-        if (!current_word->read(target_position + offset, source_position + offset, 8, transaction->rv))
+        Stripe *current_stripe = region->get_stripe(source_position + offset);
+        if (!current_stripe->read(target_position + offset, source_position + offset, 8, transaction->rv))
         {
             transaction->abort();
             return false;
@@ -550,7 +550,7 @@ bool tm_write(shared_t shared, tx_t tx, void const *source, size_t size, void *t
             if (dirty_value != nullptr)
                 memcpy(dirty_value, (void *)(source_position + offset), align);
             else
-                transaction->add_dirty(address, region->get_word(address), (const char *)(source_position + offset), align);
+                transaction->add_dirty(address, region->get_stripe(address), (const char *)(source_position + offset), align);
         }
     }
     catch (const std::bad_alloc &)
