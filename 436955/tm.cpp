@@ -27,19 +27,18 @@
 
 #include "macros.h"
 #include <atomic>
-#include <assert.h>
 #include <cstdlib>
 #include <vector>
-#include <list>
 #include <mutex>
-#include <shared_mutex>
-#include <set>
-#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <cstring>
 #include <algorithm>
-#include <iostream>
+#include <new>
+#include <sys/mman.h>
+
+const size_t NUM_WORDS = 1 << 20;
+const size_t MAX_LINEAR_SEARCH = 32;
 
 struct Word
 {
@@ -71,113 +70,158 @@ struct Word
 
     void release_lock(uint64_t wv)
     {
-        write_status.store(wv << 1);
+        write_status.store(wv << 1, std::memory_order_release);
     }
 
     void release_lock()
     {
         write_status.fetch_and(-2);
     }
+
+    bool read(uint64_t target, uint64_t source, size_t align, uint64_t rv)
+    {
+        uint64_t lock_value = write_status.load();
+        if (lock_value & 1 || (lock_value >> 1) > rv)
+            return false;
+
+        memcpy((void *)target, (void *)source, align);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        return write_status.load() == lock_value;
+    }
 };
 
-struct Segment
+struct DirtyWord
 {
-    std::vector<Word> words;
-    std::atomic<bool> is_free{false};
-    void *mem;
-    size_t size;
-    size_t align;
+    uint64_t address;
+    Word *word;
+};
 
-    Segment(size_t size, size_t align)
+struct alignas(64) Transaction
+{
+    std::atomic<uint64_t> active{UINT64_MAX};
+    Transaction *next = nullptr;
+    uint64_t rv;
+    bool is_ro;
+    std::vector<Word *> read_memory;
+    std::vector<DirtyWord> dirty_memory;
+    std::vector<char> dirty_values;
+    std::unordered_map<uint64_t, size_t> dirty_index;
+    std::vector<Word *> locked_words;
+    std::vector<void *> new_segments;
+    std::vector<void *> freed_segments;
+
+    bool try_start()
     {
-        assert(size % align == 0);
-
-        words = std::vector<Word>(size / align);
-        this->size = size;
-        this->align = align;
-
-        mem = aligned_alloc(align, size);
-        if (mem == NULL)
-            throw std::bad_alloc();
-        memset(mem, 0, size);
-    }
-    ~Segment()
-    {
-        free(mem);
-    }
-
-    bool is_in(const void *address, size_t size)
-    {
-        uint64_t segment_start = reinterpret_cast<uint64_t>(mem);
-        uint64_t address_start = reinterpret_cast<uint64_t>(address);
-
-        return (address_start >= segment_start) && (address_start < segment_start + this->size) && (address_start + size <= segment_start + this->size);
+        uint64_t expected = UINT64_MAX;
+        return active.load() == UINT64_MAX && active.compare_exchange_strong(expected, 0);
     }
 
-    void *read_unsafe(const void *address)
+    char *find_dirty(uint64_t address, size_t align)
     {
-        uint64_t segment_start = reinterpret_cast<uint64_t>(mem);
-        uint64_t address_start = reinterpret_cast<uint64_t>(address);
+        if (dirty_memory.size() <= MAX_LINEAR_SEARCH)
+        {
+            for (size_t i = 0; i < dirty_memory.size(); i++)
+                if (dirty_memory[i].address == address)
+                    return &dirty_values[i * align];
+            return nullptr;
+        }
 
-        return (void *)(reinterpret_cast<uint64_t>(mem) + (address_start - segment_start));
+        auto it = dirty_index.find(address);
+        if (it == dirty_index.end())
+            return nullptr;
+        return &dirty_values[it->second * align];
     }
 
-    Word *get_word(uint64_t address)
+    void add_dirty(uint64_t address, Word *word, const char *source, size_t align)
     {
-        size_t offset = (address - (uint64_t)mem) / align;
+        dirty_memory.push_back({address, word});
+        dirty_values.insert(dirty_values.end(), source, source + align);
 
-        assert(offset >= 0);
-        assert(offset * align < size);
-
-        return &words[offset];
+        if (dirty_memory.size() == MAX_LINEAR_SEARCH + 1)
+        {
+            for (size_t i = 0; i < dirty_memory.size(); i++)
+                dirty_index[dirty_memory[i].address] = i;
+        }
+        else if (dirty_memory.size() > MAX_LINEAR_SEARCH)
+            dirty_index[address] = dirty_memory.size() - 1;
     }
 
-    size_t num_words()
+    void finish()
     {
-        return size / align;
-    }
-    uint64_t get_address(size_t index)
-    {
-        assert(index >= 0);
-        assert(index < num_words());
-        return (uint64_t)mem + index * align;
+        read_memory.clear();
+        dirty_memory.clear();
+        dirty_values.clear();
+        if (!dirty_index.empty())
+            dirty_index.clear();
+        locked_words.clear();
+        new_segments.clear();
+        freed_segments.clear();
+        active.store(UINT64_MAX, std::memory_order_release);
     }
 
-    Word *get_word_by_index(size_t index)
+    void abort()
     {
-        assert(index >= 0);
-        assert(index < num_words());
-        return &words[index];
+        for (auto segment : new_segments)
+            free(segment);
+        finish();
     }
 };
+
+std::atomic<uint64_t> next_region_id{1};
+thread_local uint64_t last_region_id = 0;
+thread_local Transaction *last_transaction = nullptr;
 
 struct Region
 {
-
     size_t align;
-    size_t size;
-
-    std::atomic<uint64_t> clock{0};
-
-    std::list<Segment> segments;
-    std::map<uint64_t, Segment *> segment_starts;
-    std::shared_mutex segments_lock;
-
-    std::mutex transaction_start_lock;
-    std::multiset<uint64_t> transaction_starts;
-    std::map<uint64_t, std::list<Segment *>> memory_to_free;
-
+    size_t align_log;
     size_t _size;
     void *_start;
+    Word *words;
+    uint64_t id;
+    std::atomic<Transaction *> transactions{nullptr};
+
+    alignas(64) std::atomic<uint64_t> clock{0};
+
+    alignas(64) std::mutex segments_lock;
+    std::unordered_set<void *> segments;
+    std::vector<std::pair<uint64_t, void *>> memory_to_free;
 
     Region(size_t size, size_t align)
     {
+        this->id = next_region_id.fetch_add(1);
         this->align = align;
-        Segment &seg = segments.emplace_back(size, align);
-        segment_starts[reinterpret_cast<uint64_t>(seg.mem)] = &seg;
-        this->size = size;
+        this->align_log = __builtin_ctzll(align);
         this->_size = size;
-        this->_start = this->segments.front().mem;
+        this->_start = allocate_segment(size);
+        if (_start == nullptr)
+            throw std::bad_alloc();
+
+        void *mem = mmap(nullptr, NUM_WORDS * sizeof(Word), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED)
+        {
+            free(_start);
+            throw std::bad_alloc();
+        }
+        this->words = static_cast<Word *>(mem);
+    }
+
+    ~Region()
+    {
+        Transaction *transaction = transactions.load();
+        while (transaction != nullptr)
+        {
+            Transaction *next = transaction->next;
+            delete transaction;
+            transaction = next;
+        }
+
+        for (auto segment : segments)
+            free(segment);
+        for (auto &entry : memory_to_free)
+            free(entry.second);
+        free(_start);
+        munmap(words, NUM_WORDS * sizeof(Word));
     }
 
     uint64_t increment_clock()
@@ -189,65 +233,80 @@ struct Region
     {
         return clock.load();
     }
-};
 
-struct Transaction
-{
-    Region *region;
-    uint64_t rv;
-    std::list<Segment> segments;
-    std::unordered_map<uint64_t, std::pair<void *, Segment *>> dirty_memory;
-    std::vector<std::pair<uint64_t, Segment *>> read_memory;
-    std::unordered_set<uint64_t> freed_memory;
-    Segment *last_segment = nullptr;
-
-    Transaction(Region *region)
+    Transaction *get_transaction()
     {
-        this->region = region;
+        if (last_region_id == id && last_transaction->try_start())
+            return last_transaction;
 
-        region->transaction_start_lock.lock();
-        this->rv = region->get_clock();
-        region->transaction_starts.insert(this->rv);
-        region->transaction_start_lock.unlock();
+        Transaction *transaction = transactions.load();
+        while (transaction != nullptr && !transaction->try_start())
+            transaction = transaction->next;
+
+        if (transaction == nullptr)
+        {
+            transaction = new Transaction();
+            transaction->active.store(0);
+            transaction->next = transactions.load();
+            while (!transactions.compare_exchange_weak(transaction->next, transaction))
+                ;
+        }
+
+        last_region_id = id;
+        last_transaction = transaction;
+        return transaction;
     }
 
-    ~Transaction()
+    Word *get_word(uint64_t address)
     {
-        std::list<Segment *> to_free;
-        {
-            region->transaction_start_lock.lock();
-            region->transaction_starts.erase(region->transaction_starts.find(rv));
-            auto final_iterator = region->transaction_starts.empty() ? region->memory_to_free.end() : region->memory_to_free.lower_bound(*region->transaction_starts.begin());
+        return &words[((address >> align_log) + (address >> 26) * 0x9E377) & (NUM_WORDS - 1)];
+    }
 
-            for (auto it = region->memory_to_free.begin(); it != final_iterator; it = region->memory_to_free.erase(it))
-            {
-                to_free.splice(to_free.end(), it->second);
-            }
-            region->transaction_start_lock.unlock();
-        }
+    void *allocate_segment(size_t size)
+    {
+        void *segment = aligned_alloc(align, size);
+        if (segment != nullptr)
+            memset(segment, 0, size);
+        return segment;
+    }
 
-        if (!to_free.empty())
+    void update_segments(Transaction *transaction, uint64_t wv)
+    {
+        std::lock_guard<std::mutex> lock(segments_lock);
+
+        for (auto segment : transaction->new_segments)
+            segments.insert(segment);
+
+        for (auto segment : transaction->freed_segments)
+            if (segments.erase(segment) > 0)
+                memory_to_free.push_back({wv, segment});
+    }
+
+    void free_segments()
+    {
+        std::vector<void *> to_free;
         {
-            std::list<Segment> segments_to_delete;
-            std::unique_lock<std::shared_mutex> segments_lock(region->segments_lock);
-            for (auto it = region->segments.begin(); it != region->segments.end();)
+            std::lock_guard<std::mutex> lock(segments_lock);
+
+            uint64_t oldest = UINT64_MAX;
+            for (Transaction *transaction = transactions.load(); transaction != nullptr; transaction = transaction->next)
+                oldest = std::min(oldest, transaction->active.load());
+
+            for (size_t i = 0; i < memory_to_free.size();)
             {
-                auto next_segment = std::next(it);
-                if (std::find(to_free.begin(), to_free.end(), &*it) != to_free.end())
+                if (memory_to_free[i].first > oldest)
                 {
-                    region->segment_starts.erase(reinterpret_cast<uint64_t>(it->mem));
-                    segments_to_delete.splice(segments_to_delete.end(), region->segments, it);
+                    i++;
+                    continue;
                 }
-                it = next_segment;
+                to_free.push_back(memory_to_free[i].second);
+                memory_to_free[i] = memory_to_free.back();
+                memory_to_free.pop_back();
             }
         }
 
-        for (auto it : dirty_memory)
-        {
-            free(it.second.first);
-        }
-
-        // std::cout << "End tx";
+        for (auto segment : to_free)
+            free(segment);
     }
 };
 
@@ -309,11 +368,17 @@ size_t tm_align(shared_t shared) noexcept
  * @param is_ro  Whether the transaction is read-only
  * @return Opaque transaction ID, 'invalid_tx' on failure
  **/
-tx_t tm_begin(shared_t shared, bool unused(is_ro)) noexcept
+tx_t tm_begin(shared_t shared, bool is_ro) noexcept
 {
+    Region *region = static_cast<Region *>(shared);
+
     try
     {
-        return reinterpret_cast<tx_t>(new Transaction(static_cast<Region *>(shared)));
+        Transaction *transaction = region->get_transaction();
+        transaction->is_ro = is_ro;
+        transaction->rv = region->get_clock();
+        transaction->active.store(transaction->rv, std::memory_order_release);
+        return reinterpret_cast<tx_t>(transaction);
     }
     catch (...)
     {
@@ -321,22 +386,10 @@ tx_t tm_begin(shared_t shared, bool unused(is_ro)) noexcept
     }
 }
 
-void unlock_words(std::vector<Word *> &locked_words)
+static void unlock_words(std::vector<Word *> &locked_words, size_t num_locked)
 {
-    for (auto it : locked_words)
-        it->release_lock();
-}
-
-void unlock_segment(Segment *segment, std::unordered_map<uint64_t, std::pair<void *, Segment *>> &dirty_memory, size_t max_index = 1e9)
-{
-    size_t num_words = segment->num_words();
-    for (size_t index = 0; index < std::min(max_index, num_words); index++)
-    {
-        if (!dirty_memory.empty() && dirty_memory.find(segment->get_address(index)) != dirty_memory.end())
-            continue;
-
-        segment->get_word_by_index(index)->release_lock();
-    }
+    for (size_t i = 0; i < num_locked; i++)
+        locked_words[i]->release_lock();
 }
 
 /** [thread-safe] End the given transaction.
@@ -349,81 +402,31 @@ bool tm_end(shared_t shared, tx_t tx) noexcept
     Region *region = static_cast<Region *>(shared);
     Transaction *transaction = reinterpret_cast<Transaction *>(tx);
 
-    if (transaction->dirty_memory.empty() && transaction->freed_memory.empty() && transaction->segments.empty())
+    if (transaction->dirty_memory.empty() && transaction->freed_segments.empty() && transaction->new_segments.empty())
     {
-        delete transaction;
+        transaction->finish();
         return true;
     }
 
-    std::vector<std::pair<uint64_t, Segment *>> to_lock;
-    to_lock.reserve(transaction->dirty_memory.size());
-    for (auto &entry : transaction->dirty_memory)
-        to_lock.push_back({entry.first, entry.second.second});
-    std::sort(to_lock.begin(), to_lock.end());
+    std::vector<Word *> &locked_words = transaction->locked_words;
+    for (auto &dirty_word : transaction->dirty_memory)
+        locked_words.push_back(dirty_word.word);
+    std::sort(locked_words.begin(), locked_words.end());
+    locked_words.erase(std::unique(locked_words.begin(), locked_words.end()), locked_words.end());
 
-    std::vector<Segment *> freed_segments;
-    if (!transaction->freed_memory.empty())
+    for (size_t index = 0; index < locked_words.size(); index++)
     {
-        std::shared_lock<std::shared_mutex> segments_lock(region->segments_lock);
-
-        for (auto &it : transaction->freed_memory)
-        {
-            auto seg_start = region->segment_starts.find(it);
-            if (seg_start != region->segment_starts.end())
-                freed_segments.push_back(seg_start->second);
-        }
-        segments_lock.unlock();
-    }
-
-    std::vector<Word *> locked_words;
-    for (auto &[address, word_segment] : to_lock)
-    {
-        Word *word = word_segment->get_word(address);
-
         bool locked = false;
         for (int i = 0; i < 100; i++)
         {
-            if ((locked = word->try_lock()))
+            if ((locked = locked_words[index]->try_lock()))
                 break;
         }
         if (!locked)
         {
-            unlock_words(locked_words);
-            delete transaction;
+            unlock_words(locked_words, index);
+            transaction->abort();
             return false;
-        }
-        locked_words.push_back(word);
-    }
-
-    for (int i = 0; i < freed_segments.size(); i++)
-    {
-        Segment *segment = freed_segments[i];
-        size_t num_words = segment->num_words();
-        for (size_t index = 0; index < num_words; index++)
-        {
-            if (!transaction->dirty_memory.empty() && transaction->dirty_memory.find(segment->get_address(index)) != transaction->dirty_memory.end())
-                continue;
-
-            bool locked = false;
-            for (int i = 0; i < 100; i++)
-            {
-                locked = segment->get_word_by_index(index)->try_lock();
-                if (locked)
-                    break;
-            }
-            if (!locked)
-            {
-                unlock_words(locked_words);
-
-                unlock_segment(segment, transaction->dirty_memory, index);
-
-                for (int j = 0; j < i; j++)
-                {
-                    unlock_segment(freed_segments[j], transaction->dirty_memory);
-                }
-                delete transaction;
-                return false;
-            }
         }
     }
 
@@ -431,84 +434,62 @@ bool tm_end(shared_t shared, tx_t tx) noexcept
 
     if (wv != transaction->rv + 1)
     {
-        for (auto &read_address : transaction->read_memory)
+        for (auto word : transaction->read_memory)
         {
-            Word *word = read_address.second->get_word(read_address.first);
-
             uint64_t lock_value = word->write_status.load();
 
-            if (lock_value & 1 && transaction->dirty_memory.find(read_address.first) == transaction->dirty_memory.end() && transaction->freed_memory.find((uint64_t)read_address.second->mem) == transaction->freed_memory.end())
+            if (lock_value >> 1 > transaction->rv || (lock_value & 1 && !std::binary_search(locked_words.begin(), locked_words.end(), word)))
             {
-                unlock_words(locked_words);
-                for (int j = 0; j < freed_segments.size(); j++)
-                {
-                    unlock_segment(freed_segments[j], transaction->dirty_memory);
-                }
-                delete transaction;
-                return false;
-            }
-
-            if (lock_value >> 1 > transaction->rv)
-            {
-                unlock_words(locked_words);
-                for (int j = 0; j < freed_segments.size(); j++)
-                {
-                    unlock_segment(freed_segments[j], transaction->dirty_memory);
-                }
-                delete transaction;
+                unlock_words(locked_words, locked_words.size());
+                transaction->abort();
                 return false;
             }
         }
     }
 
-    for (auto dirty_address : transaction->dirty_memory)
-    {
-        uint64_t address = dirty_address.first;
-        Segment *word_segment = dirty_address.second.second;
+    size_t align = region->align;
+    for (size_t i = 0; i < transaction->dirty_memory.size(); i++)
+        memcpy((void *)transaction->dirty_memory[i].address, &transaction->dirty_values[i * align], align);
 
-        memcpy((void *)address, dirty_address.second.first, region->align);
-    }
+    bool has_freed = !transaction->freed_segments.empty();
+    if (has_freed || !transaction->new_segments.empty())
+        region->update_segments(transaction, wv);
 
+    for (auto word : locked_words)
+        word->release_lock(wv);
+
+    transaction->finish();
+
+    if (has_freed)
+        region->free_segments();
+
+    return true;
+}
+
+bool read_words(Region *region, Transaction *transaction, uint64_t source_position, size_t size, uint64_t target_position)
+{
+    size_t align = region->align;
+    for (size_t offset = 0; offset < size; offset += align)
     {
-        region->transaction_start_lock.lock();
-        for (auto segment : freed_segments)
+        if (!transaction->dirty_memory.empty())
         {
-            segment->is_free.store(true);
-            region->memory_to_free[wv].push_back(segment);
-        }
-        region->transaction_start_lock.unlock();
-    }
-
-    if (!transaction->segments.empty())
-    {
-        std::unique_lock<std::shared_mutex> segments_lock(region->segments_lock);
-        for (auto &new_seg : transaction->segments)
-            region->segment_starts[reinterpret_cast<uint64_t>(new_seg.mem)] = &new_seg;
-        region->segments.splice(region->segments.end(), transaction->segments);
-    }
-
-    for (auto dirty_address : transaction->dirty_memory)
-    {
-        uint64_t address = dirty_address.first;
-        Segment *word_segment = dirty_address.second.second;
-
-        word_segment->get_word(address)->release_lock(wv);
-    }
-
-    for (int i = 0; i < freed_segments.size(); i++)
-    {
-        Segment *segment = freed_segments[i];
-        size_t num_words = segment->num_words();
-        for (size_t index = 0; index < num_words; index++)
-        {
-            if (!transaction->dirty_memory.empty() && transaction->dirty_memory.find(segment->get_address(index)) != transaction->dirty_memory.end())
+            char *dirty_value = transaction->find_dirty(source_position + offset, align);
+            if (dirty_value != nullptr)
+            {
+                memcpy((void *)(target_position + offset), dirty_value, align);
                 continue;
-            segment->get_word_by_index(index)->release_lock(wv);
+            }
         }
-    }
 
-    delete transaction;
-    // std::cout << "Good.\n";
+        Word *current_word = region->get_word(source_position + offset);
+        if (!current_word->read(target_position + offset, source_position + offset, align, transaction->rv))
+        {
+            transaction->abort();
+            return false;
+        }
+        if (!transaction->is_ro)
+            transaction->read_memory.push_back(current_word);
+    }
     return true;
 }
 
@@ -525,73 +506,19 @@ bool tm_read(shared_t shared, tx_t tx, void const *source, size_t size, void *ta
     Region *region = static_cast<Region *>(shared);
     Transaction *transaction = reinterpret_cast<Transaction *>(tx);
 
-    for (auto &transaction_segment : transaction->segments)
-    {
-        if (transaction_segment.is_in(source, size))
-        {
-            memcpy(target, source, size);
-            return true;
-        }
-    }
-
-    Segment *source_segment = nullptr;
-    if (transaction->last_segment && transaction->last_segment->is_in(source, size))
-        source_segment = transaction->last_segment;
-    else
-    {
-        std::shared_lock<std::shared_mutex> segments_lock(region->segments_lock);
-
-        uint64_t source_start = reinterpret_cast<uint64_t>(source);
-
-        auto ub = region->segment_starts.upper_bound(source_start);
-
-        if (ub == region->segment_starts.begin())
-        {
-            segments_lock.unlock();
-            delete transaction;
-            return false;
-        }
-
-        source_segment = prev(ub)->second;
-
-        if (!source_segment->is_in(source, size))
-        {
-            segments_lock.unlock();
-            delete transaction;
-            return false;
-        }
-        transaction->last_segment = source_segment;
-    }
-    if (source_segment == nullptr)
-    {
-        delete transaction;
-        return false;
-    }
-
     uint64_t source_position = reinterpret_cast<uint64_t>(source);
-    size_t align = region->align;
-    for (size_t offset = 0; offset < size; offset += align)
-    {
-        if (!transaction->dirty_memory.empty() && transaction->dirty_memory.find(source_position + offset) != transaction->dirty_memory.end())
-            memcpy((void *)((uint64_t)(target) + offset), transaction->dirty_memory[source_position + offset].first, align);
-        else
-        {
-            Word *current_word = source_segment->get_word(source_position + offset);
+    uint64_t target_position = reinterpret_cast<uint64_t>(target);
 
-            uint64_t lock_value = current_word->write_status.load();
-            if (lock_value & 1 || (lock_value >> 1) > transaction->rv)
-            {
-                delete transaction;
-                return false;
-            }
-            memcpy((void *)((uint64_t)(target) + offset), (void *)((uint64_t)(source) + offset), align);
-            lock_value = current_word->write_status.load();
-            if (lock_value & 1 || (lock_value >> 1) > transaction->rv)
-            {
-                delete transaction;
-                return false;
-            }
-            transaction->read_memory.push_back({source_position + offset, source_segment});
+    if (!transaction->is_ro || region->align != 8)
+        return read_words(region, transaction, source_position, size, target_position);
+
+    for (size_t offset = 0; offset < size; offset += 8)
+    {
+        Word *current_word = region->get_word(source_position + offset);
+        if (!current_word->read(target_position + offset, source_position + offset, 8, transaction->rv))
+        {
+            transaction->abort();
+            return false;
         }
     }
     return true;
@@ -610,67 +537,26 @@ bool tm_write(shared_t shared, tx_t tx, void const *source, size_t size, void *t
     Region *region = static_cast<Region *>(shared);
     Transaction *transaction = reinterpret_cast<Transaction *>(tx);
 
-    for (auto &transaction_segment : transaction->segments)
-    {
-        if (transaction_segment.is_in(target, size))
-        {
-            memcpy(target, source, size);
-            return true;
-        }
-    }
-
-    Segment *target_segment = nullptr;
-    if (transaction->last_segment && transaction->last_segment->is_in(target, size))
-        target_segment = transaction->last_segment;
-    else
-    {
-        std::shared_lock<std::shared_mutex> segments_lock(region->segments_lock);
-        uint64_t target_start = reinterpret_cast<uint64_t>(target);
-
-        auto ub = region->segment_starts.upper_bound(target_start);
-
-        if (ub == region->segment_starts.begin())
-        {
-            segments_lock.unlock();
-            delete transaction;
-            return false;
-        }
-
-        target_segment = prev(ub)->second;
-
-        if (!target_segment->is_in(target, size))
-        {
-            segments_lock.unlock();
-            delete transaction;
-            return false;
-        }
-        transaction->last_segment = target_segment;
-    }
-    if (target_segment == nullptr)
-    {
-        delete transaction;
-        return false;
-    }
-
     uint64_t source_position = reinterpret_cast<uint64_t>(source);
     uint64_t target_position = reinterpret_cast<uint64_t>(target);
     size_t align = region->align;
-    for (size_t offset = 0; offset < size; offset += align)
+    try
     {
-        if (!transaction->dirty_memory.empty() && transaction->dirty_memory.find(target_position + offset) != transaction->dirty_memory.end())
+        for (size_t offset = 0; offset < size; offset += align)
         {
-            memcpy(transaction->dirty_memory[target_position + offset].first, (void *)(source_position + offset), region->align);
-            continue;
-        }
+            uint64_t address = target_position + offset;
+            char *dirty_value = transaction->find_dirty(address, align);
 
-        void *mem = malloc(region->align);
-        if (mem == nullptr)
-        {
-            delete transaction;
-            return false;
+            if (dirty_value != nullptr)
+                memcpy(dirty_value, (void *)(source_position + offset), align);
+            else
+                transaction->add_dirty(address, region->get_word(address), (const char *)(source_position + offset), align);
         }
-        memcpy(mem, (void *)(source_position + offset), region->align);
-        transaction->dirty_memory[target_position + offset] = {mem, target_segment};
+    }
+    catch (const std::bad_alloc &)
+    {
+        transaction->abort();
+        return false;
     }
 
     return true;
@@ -688,16 +574,12 @@ Alloc tm_alloc(shared_t shared, tx_t tx, size_t size, void **(target)) noexcept
     Region *region = static_cast<Region *>(shared);
     Transaction *transaction = reinterpret_cast<Transaction *>(tx);
 
-    try
-    {
-        Segment &new_segment = transaction->segments.emplace_back(size, region->align);
-        *target = new_segment.mem;
-    }
-    catch (const std::bad_alloc &)
-    {
+    void *segment = region->allocate_segment(size);
+    if (segment == nullptr)
         return Alloc::nomem;
-    }
 
+    transaction->new_segments.push_back(segment);
+    *target = segment;
     return Alloc::success;
 }
 
@@ -707,20 +589,10 @@ Alloc tm_alloc(shared_t shared, tx_t tx, size_t size, void **(target)) noexcept
  * @param target Address of the first byte of the previously allocated segment to deallocate
  * @return Whether the whole transaction can continue
  **/
-bool tm_free(shared_t shared, tx_t tx, void *target) noexcept
+bool tm_free(shared_t unused(shared), tx_t tx, void *target) noexcept
 {
-    Region *region = static_cast<Region *>(shared);
     Transaction *transaction = reinterpret_cast<Transaction *>(tx);
 
-    for (auto it = transaction->segments.begin(); it != transaction->segments.end(); ++it)
-    {
-        if (it->mem == target)
-        {
-            transaction->segments.erase(it);
-            return true;
-        }
-    }
-
-    transaction->freed_memory.insert((uint64_t)target);
+    transaction->freed_segments.push_back(target);
     return true;
 }
